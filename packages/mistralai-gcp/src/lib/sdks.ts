@@ -311,7 +311,11 @@ export class ClientSDK {
 
         return response;
       },
-      { config: options.retryConfig, statusCodes: options.retryCodes },
+      {
+        config: options.retryConfig,
+        statusCodes: options.retryCodes,
+        signal: request.signal,
+      },
     ).then(
       (r) => OK(r),
       (err) => {
