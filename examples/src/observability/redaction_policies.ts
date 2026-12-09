@@ -11,7 +11,7 @@
  * them instead of replacing them wholesale:
  *   - AttributeRedactionPolicy: DEFAULT_SENSITIVE_ATTRIBUTE_KEYS,
  *     DEFAULT_SENSITIVE_ATTRIBUTE_FRAGMENTS, DEFAULT_SAFE_ATTRIBUTE_KEYS,
- *     DEFAULT_TOKEN_PATTERNS
+ *     DEFAULT_PII_SECRET_PATTERNS (used for values it keeps)
  *   - RegexRedactionPolicy: DEFAULT_PII_SECRET_PATTERNS
  *
  * CallbackRedactionPolicy is different in kind: instead of extending constants

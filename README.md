@@ -1593,9 +1593,38 @@ await configureTelemetry(client, "dedicated", {                                 
 
 | Policy | Strategy | Trade-off |
 | ------ | -------- | --------- |
-| `RegexRedactionPolicy` (default, `redaction: true`) | Content-oriented: keeps keys and structure, redacts matched substrings (secret tokens plus PII — emails, card-like sequences, IPv4). | Redacts most sensitive data while preserving observability value; may miss free-form PII or secrets not in the pattern set. |
+| `RegexRedactionPolicy` (default, `redaction: true`) | Content-oriented: keeps keys and structure, recursively redacts matched substrings in strings, arrays and nested objects. Covers whole PEM private-key blocks (header, base64 body and footer), API tokens, emails, card-like sequences, IBANs (checksum-validated), phone numbers, national/SSN-style IDs and IPv4 addresses. | Redacts most sensitive data while preserving observability value; may miss free-form PII or secrets not in the pattern set. |
 | `AttributeRedactionPolicy` | Key-oriented: redacts whole values for sensitive keys (explicit set, fragment match, or non-primitive value), then scans kept values for secret token patterns. | Very conservative, but erases most prompt/response content. |
 | `CallbackRedactionPolicy` (`redaction: <callback>`) | Your `(key, value) => value \| undefined` masker per attribute; return `undefined` to drop the attribute. | Full control; you own the logic. |
+
+Every span surface goes through the same policy: span name, attributes, event names
+and attributes, link attributes, resource attributes and the status description.
+Nested objects and arrays are walked recursively, so a phone number or key body
+is treated the same whether it is top-level or several levels deep.
+
+Oversized values are bounded rather than dropped. The defaults are 8,192
+characters per string and 16,384 bytes per top-level attribute; a shortened
+value keeps its leading content and gains explicit companion attributes:
+
+- `<key>.truncated`: `true`
+- `<key>.original_length`: original length before truncation
+- `<key>.truncated_reason`: `"max_attribute_size"`
+
+Pass custom bounds as the third argument to `RedactingSpanExporter`, or use the
+exported `limitAttributes` helper directly:
+
+```typescript
+new RedactingSpanExporter(exporter, policy, {
+  maxAttributeValueLength: 4_096,
+  maxAttributeBytes: 8_192,
+});
+```
+
+Redaction is isolated per span. If a policy or callback throws for one span,
+that span is re-redacted with the conservative key-oriented policy; if even
+that fails, a content-free marker span is emitted. The remaining spans in the
+batch are still exported. A synchronous exporter failure is reported through
+the export result callback instead of throwing.
 
 The built-in defaults are exported as constants, so you can extend them instead of replacing them wholesale:
 

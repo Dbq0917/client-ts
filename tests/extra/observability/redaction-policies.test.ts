@@ -256,6 +256,104 @@ describe("RegexRedactionPolicy", () => {
     const out = new RegexRedactionPolicy().redactAttributes({ nums: [1, 2, 3] });
     expect(out["nums"]).toEqual([1, 2, 3]);
   });
+
+  test("redacts the entire PEM private-key block, not just its header", () => {
+    const pem = [
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "MIIEowIBAAKCAQEA" + "a".repeat(48),
+      "b".repeat(64),
+      "c".repeat(64),
+      "-----END RSA PRIVATE KEY-----",
+    ].join("\n");
+    const out = new RegexRedactionPolicy().redactAttributes({
+      note: `before ${pem} after`,
+    });
+    const value = out["note"] as string;
+    expect(value).toBe(`before ${DEFAULT_REDACTED_VALUE} after`);
+    expect(value).not.toContain("a".repeat(48));
+    expect(value).not.toContain("b".repeat(64));
+    expect(value).not.toContain("-----END RSA PRIVATE KEY-----");
+  });
+
+  test("redacts an orphaned private-key header and its body to end of value", () => {
+    const pem = [
+      "-----BEGIN OPENSSH PRIVATE KEY-----",
+      "b3BlbnNzaC1rZXktdjEAAAAA" + "a".repeat(32),
+      "dGhlIHNlY3JldCBib2R5",
+    ].join("\n");
+    const out = new RegexRedactionPolicy().redactAttributes({
+      note: `key follows: ${pem}`,
+    });
+    expect(out["note"]).toBe(`key follows: ${DEFAULT_REDACTED_VALUE}`);
+  });
+
+  test.each([
+    "DE89 3704 0044 0532 0130 00",
+    "de89 3704 0044 0532 0130 00",
+    "GB82WEST12345698765432",
+    "FR1420041010050500013M02606",
+  ])("redacts valid IBAN %s", (iban) => {
+    const out = new RegexRedactionPolicy().redactAttributes({
+      note: `account ${iban} on file`,
+    });
+    const value = out["note"] as string;
+    expect(value).toBe(`account ${DEFAULT_REDACTED_VALUE} on file`);
+  });
+
+  test("does not redact a country-prefixed token that is not a valid IBAN", () => {
+    const out = new RegexRedactionPolicy().redactAttributes({
+      note: "reference AB12CDEFGHIJKLMNOPQ",
+    });
+    expect(out["note"]).toBe("reference AB12CDEFGHIJKLMNOPQ");
+  });
+
+  test.each([
+    "+1 (415) 555-2671",
+    "+44 20 7946 0958",
+    "+86 138 0013 8000",
+    "+8613800138000",
+    "008613800138000",
+    "13800138000",
+    "138 0013 8000",
+    "415-555-2671",
+    "020 7946 0958",
+  ])("redacts phone number %s", (phone) => {
+    const out = new RegexRedactionPolicy().redactAttributes({
+      note: `call ${phone} now`,
+    });
+    const value = out["note"] as string;
+    expect(value).toBe(`call ${DEFAULT_REDACTED_VALUE} now`);
+  });
+
+  test.each([
+    "11010519491231002X",
+    "123-45-6789",
+  ])("redacts national ID %s", (id) => {
+    const out = new RegexRedactionPolicy().redactAttributes({
+      note: `id ${id} verified`,
+    });
+    expect(out["note"]).toBe(`id ${DEFAULT_REDACTED_VALUE} verified`);
+  });
+
+  test("redacts deeply nested objects and arrays", () => {
+    const nested = {
+      level1: {
+        level2: [
+          {
+            level3: {
+              phone: "+8613800138000",
+              iban: "DE89370400440532013000",
+            },
+          },
+        ],
+      },
+    };
+    const out = new RegexRedactionPolicy().redactAttributes({
+      payload: nested as never,
+    });
+    expect(JSON.stringify(out["payload"])).not.toContain("13800138000");
+    expect(JSON.stringify(out["payload"])).not.toContain("DE89370400440532013000");
+  });
 });
 
 describe("CallbackRedactionPolicy", () => {
@@ -279,5 +377,19 @@ describe("CallbackRedactionPolicy", () => {
     );
     const out = policy.redactAttributes({ drop: "x", keep: "y" });
     expect(out).toEqual({ keep: "y" });
+  });
+
+  test("a throwing callback fails closed for that attribute only", () => {
+    const policy = new CallbackRedactionPolicy((key) => {
+      if (key === "boom") {
+        throw new Error("callback failure");
+      }
+      return key === "keep" ? "y" : DEFAULT_REDACTED_VALUE;
+    });
+    const out = policy.redactAttributes({ boom: "secret", keep: "y" });
+    expect(out).toEqual({
+      boom: DEFAULT_REDACTED_VALUE,
+      keep: "y",
+    });
   });
 });

@@ -19,6 +19,9 @@ export type AttributeMaskCallback = (
 
 export const DEFAULT_REDACTED_VALUE = "[REDACTED]";
 
+/** Maximum nesting depth walked while redacting an attribute value. */
+export const DEFAULT_MAX_REDACTION_DEPTH = 32;
+
 export function defaultRedactionPolicy(): RedactionPolicy {
   return new RegexRedactionPolicy();
 }
@@ -113,7 +116,31 @@ export const DEFAULT_SAFE_ATTRIBUTE_KEYS: ReadonlySet<string> = new Set([
   "url.scheme",
 ]);
 
+const PRIVATE_KEY_ARMOR =
+  String.raw`(?:[A-Z0-9]+ )?(?:ENCRYPTED )?(?:PRIVATE KEY(?: BLOCK)?)`;
+
+/**
+ * Match an entire PEM private-key block, header through footer, including the
+ * base64 body. Matching only the `BEGIN ...` line leaks the key material on the
+ * following lines, which is the most valuable part of the secret.
+ */
+export const DEFAULT_PRIVATE_KEY_PATTERN: RegExp = new RegExp(
+  String.raw`-----BEGIN ${PRIVATE_KEY_ARMOR}-----[\s\S]*?-----END ${PRIVATE_KEY_ARMOR}-----`,
+  "gi",
+);
+
+/**
+ * Fallback for a malformed/truncated PEM block whose footer is missing:
+ * redact from the header to the end of the string rather than leave the body.
+ */
+export const DEFAULT_ORPHANED_PRIVATE_KEY_PATTERN: RegExp = new RegExp(
+  String.raw`-----BEGIN ${PRIVATE_KEY_ARMOR}-----[\s\S]*$`,
+  "gi",
+);
+
 export const DEFAULT_TOKEN_PATTERNS: readonly RegExp[] = [
+  DEFAULT_PRIVATE_KEY_PATTERN,
+  DEFAULT_ORPHANED_PRIVATE_KEY_PATTERN,
   /bearer\s+[a-z0-9._-]+/gi,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
@@ -121,7 +148,6 @@ export const DEFAULT_TOKEN_PATTERNS: readonly RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
   /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/g,
   /\b[sr]k_(?:live|test)_[0-9A-Za-z]{10,}\b/g,
   // AI providers
   /\bsk-ant-[A-Za-z0-9\-_]{20,}\b/g,
@@ -148,10 +174,47 @@ export const DEFAULT_TOKEN_PATTERNS: readonly RegExp[] = [
   /https:\/\/hooks\.zapier\.com\/hooks\/catch\/[A-Za-z0-9/]{16,}/g,
 ];
 
+// Chinese resident identity-card number (18 digits, date-validated) and the
+// legacy 15-digit form. The date segment keeps arbitrary order/transaction IDs
+// out of the match.
+export const DEFAULT_NATIONAL_ID_PATTERNS: readonly RegExp[] = [
+  /\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx]\b/g,
+  /\b[1-9]\d{5}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}\b/g,
+  // US Social Security number.
+  /\b\d{3}-\d{2}-\d{4}\b/g,
+];
+
+export const DEFAULT_PHONE_PATTERNS: readonly RegExp[] = [
+  // Chinese mobile numbers, with optional +86/0086/86 prefix and common
+  // 3-4-4 grouping.
+  /(?<!\d)(?:(?:\+|00)?86[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}\b/g,
+  // E.164/international numbers written with a leading plus sign.
+  /\+[0-9](?:[0-9()]|[ -])[0-9() .-]{5,18}[0-9]/g,
+  // Parenthesised area code: (415) 555-2671.
+  /\b\(\d{1,3}\)[ -]?\d{3,4}[ -]?\d{3,4}\b/g,
+  // Common 3-3-4 and 3-4-4 national formats: 415-555-2671, 020 7946 0958.
+  /\b\d{3}[ -.]\d{3}[ -.]\d{4}\b/g,
+  /\b\d{3}[ -]\d{4}[ -]\d{4}\b/g,
+];
+
+/**
+ * IBAN candidates. They are validated with the ISO 13616 mod-97 checksum before
+ * replacement, so ordinary short country-prefixed tokens are not over-redacted.
+ */
+export const DEFAULT_IBAN_CANDIDATE_PATTERNS: readonly RegExp[] = [
+  /\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b/gi,
+  /\b[A-Z]{2}[0-9]{2}(?:[ -][A-Z0-9]+){2,12}\b/gi,
+];
+
 export const DEFAULT_PII_SECRET_PATTERNS: readonly RegExp[] = [
   ...DEFAULT_TOKEN_PATTERNS,
+  // Identity and phone patterns run before the card-like catch-all: a
+  // 3-4-4 phone such as "+86 138 0013 8000" has 13 digits and would otherwise
+  // be consumed as a card number starting after the "+".
+  ...DEFAULT_NATIONAL_ID_PATTERNS,
+  ...DEFAULT_PHONE_PATTERNS,
   // Email addresses
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+  /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}\b/g,
   // Credit-card-like sequences (13-16 digits, optional spaces/dashes)
   /\b(?:\d[ -]?){13,16}\b/g,
   // IPv4 addresses
@@ -258,7 +321,9 @@ export class AttributeRedactionPolicy extends RedactionPolicy {
     this.safeKeys = options.safeKeys ?? DEFAULT_SAFE_ATTRIBUTE_KEYS;
     this.sensitiveFragments =
       options.sensitiveFragments ?? DEFAULT_SENSITIVE_ATTRIBUTE_FRAGMENTS;
-    this.tokenPatterns = options.tokenPatterns ?? DEFAULT_TOKEN_PATTERNS;
+    // Kept values still need PII scanning; use the full secret + PII set so a
+    // phone/IBAN/ID cannot slip through just because its key looked safe.
+    this.tokenPatterns = options.tokenPatterns ?? DEFAULT_PII_SECRET_PATTERNS;
     this.redactNonPrimitive = options.redactNonPrimitive ?? true;
     this.redactedValue = options.redactedValue ?? DEFAULT_REDACTED_VALUE;
     this.emitRedactionMetadata = options.emitRedactionMetadata ?? false;
@@ -372,7 +437,14 @@ export class CallbackRedactionPolicy extends RedactionPolicy {
       if (value === undefined) {
         continue;
       }
-      const masked = this.maskFunction(key, value);
+      let masked: AttributeValue | undefined;
+      try {
+        masked = this.maskFunction(key, value);
+      } catch {
+        // A user callback is untrusted code. Fail closed for this attribute so
+        // one bad callback invocation cannot suppress the whole span/batch.
+        masked = DEFAULT_REDACTED_VALUE;
+      }
       if (masked === undefined) {
         continue;
       }
@@ -395,27 +467,74 @@ function redactValueCounting(
   value: AttributeValue,
   patterns: readonly RegExp[],
   redactedValue: string = DEFAULT_REDACTED_VALUE,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
 ): [AttributeValue, number] {
   if (typeof value === "string") {
     return redactTextCounting(value, patterns, redactedValue);
   }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return [value, 0];
+  }
+  if (value == null || typeof value !== "object") {
+    return [value, 0];
+  }
+  if (depth >= DEFAULT_MAX_REDACTION_DEPTH) {
+    return [redactedValue, 0];
+  }
+  if (seen.has(value)) {
+    return ["[Circular]", 0];
+  }
   if (Array.isArray(value)) {
-    let total = 0;
-    const items = value.map((item) => {
-      if (typeof item === "string") {
-        const [redactedItem, count] = redactTextCounting(
-          item,
+    seen.add(value);
+    try {
+      let total = 0;
+      const items = value.map((item) => {
+        const [redactedItem, count] = redactValueCounting(
+          item as AttributeValue,
           patterns,
           redactedValue,
+          depth + 1,
+          seen,
         );
         total += count;
         return redactedItem;
-      }
-      return item;
-    });
-    return [items as AttributeValue, total];
+      });
+      return [items as AttributeValue, total];
+    } finally {
+      seen.delete(value);
+    }
   }
-  return [value, 0];
+
+  // Nested plain objects can appear in message/tool payloads or custom
+  // attributes. Walk them so deeply nested PII is treated exactly like a
+  // top-level string.
+  const redactedObject: Record<string, AttributeValue> = {};
+  let total = 0;
+  seen.add(value);
+  try {
+    for (const [key, nested] of Object.entries(value)) {
+      if (nested === undefined) {
+        continue;
+      }
+      try {
+        const [redactedNested, count] = redactValueCounting(
+          nested as AttributeValue,
+          patterns,
+          redactedValue,
+          depth + 1,
+          seen,
+        );
+        redactedObject[key] = redactedNested;
+        total += count;
+      } catch {
+        redactedObject[key] = redactedValue;
+      }
+    }
+  } finally {
+    seen.delete(value);
+  }
+  return [redactedObject as unknown as AttributeValue, total];
 }
 
 function redactText(
@@ -431,8 +550,7 @@ function redactTextCounting(
   patterns: readonly RegExp[],
   redactedValue: string = DEFAULT_REDACTED_VALUE,
 ): [string, number] {
-  let redacted = text;
-  let total = 0;
+  let [redacted, total] = redactIbans(text, redactedValue);
   for (const pattern of patterns) {
     redacted = redacted.replace(pattern, () => {
       total += 1;
@@ -440,6 +558,64 @@ function redactTextCounting(
     });
   }
   return [redacted, total];
+}
+
+function redactIbans(
+  text: string,
+  redactedValue: string,
+): [string, number] {
+  let redacted = text;
+  let total = 0;
+  for (const pattern of DEFAULT_IBAN_CANDIDATE_PATTERNS) {
+    redacted = redacted.replace(pattern, (candidate) => {
+      const validPrefix = findValidIbanPrefix(candidate);
+      if (validPrefix == null) {
+        return candidate;
+      }
+      total += 1;
+      // The case-insensitive grouped candidate can run into following words;
+      // replace only the checksum-valid prefix and keep the rest.
+      return `${redactedValue}${candidate.slice(validPrefix.length)}`;
+    });
+  }
+  return [redacted, total];
+}
+
+function findValidIbanPrefix(candidate: string): string | null {
+  let current = candidate;
+  while (current.length >= 15) {
+    if (isValidIban(current.replace(/[^A-Za-z0-9]/g, "").toUpperCase())) {
+      return current;
+    }
+    const trimmed = current.replace(/[ -][A-Za-z0-9]+$/, "");
+    if (trimmed === current) {
+      break;
+    }
+    current = trimmed;
+  }
+  return null;
+}
+
+function isValidIban(value: string): boolean {
+  if (value.length < 15 || value.length > 34) {
+    return false;
+  }
+  if (!/^[A-Z]{2}[0-9]{2}/.test(value)) {
+    return false;
+  }
+
+  const rearranged = value.slice(4) + value.slice(0, 4);
+  let remainder = 0;
+  for (const char of rearranged) {
+    if (char >= "0" && char <= "9") {
+      remainder = (remainder * 10 + (char.charCodeAt(0) - 48)) % 97;
+    } else if (char >= "A" && char <= "Z") {
+      remainder = (remainder * 100 + (char.charCodeAt(0) - 55)) % 97;
+    } else {
+      return false;
+    }
+  }
+  return remainder === 1;
 }
 
 const REDACTION_METADATA_SUFFIXES: readonly string[] = [
